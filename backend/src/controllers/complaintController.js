@@ -127,23 +127,21 @@ const updateComplaintStatus = async (req, res) => {
       });
     }
 
-    const allowedStatuses = [
-      'SUBMITTED',
-      'UNDER_REVIEW',
-      'APPROVED',
-      'ASSIGNED',
-      'IN_PROGRESS',
-      'RESOLUTION_SUBMITTED',
-      'RESOLVED',
-      'REJECTED',
-      'NEEDS_INFO',
-      'REOPENED'
-    ];
-
-    if (!allowedStatuses.includes(status)) {
+    if (typeof status !== 'string') {
       return res.status(400).json({
         success: false,
         message: 'Invalid complaint status'
+      });
+    }
+
+    // Validate remarks before changing the complaint
+    if (
+      remarks !== undefined &&
+      (typeof remarks !== 'string' || remarks.trim().length > 500)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Remarks must be text and cannot exceed 500 characters'
       });
     }
 
@@ -158,16 +156,39 @@ const updateComplaintStatus = async (req, res) => {
 
     const previousStatus = complaint.status;
 
-    complaint.status = status;
-    await complaint.save();
+    const allowedTransitions = {
+      SUBMITTED: ['UNDER_REVIEW'],
+      UNDER_REVIEW: ['APPROVED', 'REJECTED', 'NEEDS_INFO'],
+      NEEDS_INFO: ['UNDER_REVIEW'],
+      REOPENED: ['UNDER_REVIEW']
+    };
+    const nextStatuses = Object.prototype.hasOwnProperty.call(
+      allowedTransitions,
+      previousStatus
+    )
+      ? allowedTransitions[previousStatus]
+      : [];
 
+    if (!nextStatuses.includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid status transition from ${previousStatus} to ${status}`
+      });
+    }
+
+    const cleanRemarks = remarks?.trim();
+
+    // Create history first so validation failures do not change complaint status
     await StatusHistory.create({
       complaint: complaint._id,
       previousStatus,
       newStatus: status,
       updatedBy: req.user.id,
-      remarks
+      remarks: cleanRemarks
     });
+
+    complaint.status = status;
+    await complaint.save();
 
     res.status(200).json({
       success: true,
@@ -207,12 +228,18 @@ const getComplaintHistory = async (req, res) => {
       });
     }
 
-    // Citizens can only view their own complaint history
-    // Admins and workers can view complaint history
-    if (
+    const userId = String(req.user.id);
+    const isAdmin = req.user.role === 'ADMIN';
+    const isCitizenOwner =
       req.user.role === 'CITIZEN' &&
-      complaint.reportedBy.toString() !== req.user.id
-    ) {
+      complaint.reportedBy &&
+      String(complaint.reportedBy) === userId;
+    const isAssignedWorker =
+      req.user.role === 'WORKER' &&
+      complaint.assignedWorker &&
+      String(complaint.assignedWorker) === userId;
+
+    if (!isAdmin && !isCitizenOwner && !isAssignedWorker) {
       return res.status(403).json({
         success: false,
         message: 'You are not authorized to view this history'
@@ -265,13 +292,19 @@ const assignComplaint = async (req, res) => {
     }
 
     // Validate department
-    if (
-      typeof department !== 'string' ||
-      !department.trim()
-    ) {
+    if (typeof department !== 'string' || !department.trim()) {
       return res.status(400).json({
         success: false,
         message: 'Department is required'
+      });
+    }
+
+    const normalizedDepartment = department.trim();
+
+    if (normalizedDepartment.length > 100) {
+      return res.status(400).json({
+        success: false,
+        message: 'Department must not exceed 100 characters'
       });
     }
 
@@ -289,8 +322,8 @@ const assignComplaint = async (req, res) => {
       });
     }
 
-    // Find complaint
-    const complaint = await Complaint.findById(id);
+    // Load complaint while preserving original stored field values
+    const complaint = await Complaint.findById(id).lean();
 
     if (!complaint) {
       return res.status(404).json({
@@ -307,36 +340,247 @@ const assignComplaint = async (req, res) => {
       });
     }
 
-    const previousStatus = complaint.status;
+    // Capture previous assignment details
+    const previousWorkerExists =
+      Object.prototype.hasOwnProperty.call(
+        complaint,
+        'assignedWorker'
+      );
 
-    // Assign worker and department
-    complaint.assignedWorker = worker._id;
-    complaint.assignedDepartment = department.trim();
-    complaint.status = 'ASSIGNED';
+    const previousWorkerValue = complaint.assignedWorker;
 
-    await complaint.save();
+    const previousWorkerId = previousWorkerValue
+      ? previousWorkerValue.toString()
+      : null;
 
-    // Record assignment in status history
-    if (previousStatus !== 'ASSIGNED') {
-      await StatusHistory.create({
-        complaint: complaint._id,
-        previousStatus,
-        newStatus: 'ASSIGNED',
-        updatedBy: req.user.id,
-        remarks: `Assigned to ${worker.fullName} - ${department.trim()}`
+    const previousDepartmentExists =
+      Object.prototype.hasOwnProperty.call(
+        complaint,
+        'assignedDepartment'
+      );
+
+    const previousDepartment = complaint.assignedDepartment;
+
+    const workerChanged =
+      previousWorkerId !== worker._id.toString();
+
+    const departmentChanged =
+      previousDepartment !== normalizedDepartment;
+
+    // Avoid unnecessary updates and duplicate history
+    if (
+      complaint.status === 'ASSIGNED' &&
+      !workerChanged &&
+      !departmentChanged
+    ) {
+      return res.status(200).json({
+        success: true,
+        message: 'Complaint assigned successfully',
+        complaint
       });
     }
 
-    res.status(200).json({
+    // Fetch previous worker's name
+    let previousWorkerName = 'Unknown worker';
+
+    if (previousWorkerId) {
+      const previousAssignment = {
+        assignedWorker: previousWorkerValue
+      };
+
+      await Complaint.populate(previousAssignment, {
+        path: 'assignedWorker',
+        select: 'fullName'
+      });
+
+      if (
+        previousAssignment.assignedWorker &&
+        previousAssignment.assignedWorker.fullName
+      ) {
+        previousWorkerName =
+          previousAssignment.assignedWorker.fullName;
+      }
+    }
+
+    // Prepare previous department label
+    const previousDepartmentLabel =
+      typeof previousDepartment === 'string' &&
+      previousDepartment.trim()
+        ? previousDepartment.trim()
+        : 'unassigned';
+
+    // Generate assignment history remarks
+    let remarks;
+
+    if (complaint.status !== 'ASSIGNED') {
+      remarks =
+        `Assigned to ${worker.fullName} - ${normalizedDepartment}`;
+    } else if (workerChanged && departmentChanged) {
+      remarks =
+        `Reassigned from ${previousWorkerName} ` +
+        `(${previousDepartmentLabel}) to ${worker.fullName} ` +
+        `(${normalizedDepartment})`;
+    } else if (workerChanged) {
+      remarks =
+        `Reassigned from ${previousWorkerName} to ${worker.fullName} ` +
+        `- ${normalizedDepartment}`;
+    } else {
+      remarks =
+        `Changed department from ${previousDepartmentLabel} ` +
+        `to ${normalizedDepartment} for ${previousWorkerName}`;
+    }
+
+    // Validate generated remarks
+    if (remarks.length > 500) {
+      return res.status(400).json({
+        success: false,
+        message: 'Assignment history remarks must not exceed 500 characters'
+      });
+    }
+
+    // Prepare history document
+    const history = new StatusHistory({
+      complaint: complaint._id,
+      previousStatus: complaint.status,
+      newStatus: 'ASSIGNED',
+      updatedBy: req.user.id,
+      remarks
+    });
+
+    // Validate history before database writes
+    try {
+      await history.validate();
+    } catch (error) {
+      return res.status(400).json({
+        success: false,
+        message: error.message
+      });
+    }
+
+    // Save history first
+    await history.save();
+
+    // Build conditions to match the exact previous assignment
+    const exactFieldConditions = (field, exists, value) => {
+      if (!exists) {
+        return [
+          { [field]: { $exists: false } }
+        ];
+      }
+
+      if (value === null) {
+        return [
+          { [field]: null },
+          { [field]: { $exists: true } }
+        ];
+      }
+
+      return [
+        { [field]: value }
+      ];
+    };
+
+    // Conditional update prevents overwriting a concurrent assignment
+    const updateFilter = {
+      _id: id,
+      status: complaint.status,
+      $and: [
+        ...exactFieldConditions(
+          'assignedWorker',
+          previousWorkerExists,
+          previousWorkerValue
+        ),
+        ...exactFieldConditions(
+          'assignedDepartment',
+          previousDepartmentExists,
+          previousDepartment
+        )
+      ]
+    };
+
+    let updatedComplaint;
+
+    try {
+      updatedComplaint = await Complaint.findOneAndUpdate(
+        updateFilter,
+        {
+          $set: {
+            assignedWorker: worker._id,
+            assignedDepartment: normalizedDepartment,
+            status: 'ASSIGNED'
+          }
+        },
+        {
+          new: true,
+          runValidators: true
+        }
+      );
+    } catch (error) {
+      // The database may have applied the update even if
+      // the connection failed before confirmation.
+      // Do not delete history when the outcome is uncertain.
+      console.error(
+        'Complaint assignment update failed after history was saved; ' +
+        'the outcome may be uncertain and requires reconciliation:',
+        {
+          complaintId: id,
+          historyId: history._id,
+          error
+        }
+      );
+
+      return res.status(500).json({
+        success: false,
+        message: 'Unable to assign complaint'
+      });
+    }
+
+    // Handle concurrent assignment changes
+    if (!updatedComplaint) {
+      try {
+        const deletion = await StatusHistory.deleteOne({
+          _id: history._id
+        });
+
+        if (deletion.deletedCount !== 1) {
+          console.error(
+            'Assignment conflict occurred but its history record ' +
+            'was not deleted; reconciliation is required:',
+            {
+              complaintId: id,
+              historyId: history._id
+            }
+          );
+        }
+      } catch (error) {
+        console.error(
+          'Unable to delete assignment history after a conditional ' +
+          'update conflict; reconciliation is required:',
+          {
+            complaintId: id,
+            historyId: history._id,
+            error
+          }
+        );
+      }
+
+      return res.status(409).json({
+        success: false,
+        message: 'Complaint assignment changed while the request was processed'
+      });
+    }
+
+    // Successful assignment
+    return res.status(200).json({
       success: true,
       message: 'Complaint assigned successfully',
-      complaint
+      complaint: updatedComplaint
     });
 
   } catch (error) {
     console.error('Assign complaint error:', error);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: 'Unable to assign complaint'
     });
@@ -344,7 +588,7 @@ const assignComplaint = async (req, res) => {
 };
 
 
-// Admin: Get a single complaint with its status history
+// 7. Admin: Get a single complaint with its status history
 const getAdminComplaintById = async (req, res) => {
   try {
     const complaint = await Complaint.findById(req.params.id)
@@ -371,16 +615,17 @@ const getAdminComplaintById = async (req, res) => {
     });
 
   } catch (error) {
+    console.error('Get admin complaint error:', error);
+
     res.status(500).json({
       success: false,
-      message: 'Unable to retrieve complaint details',
-      error: error.message
+      message: 'Unable to retrieve complaint details'
     });
   }
 };
 
 
-// Admin: Get all complaints
+// 8. Admin: Get all complaints
 const getAllComplaints = async (req, res) => {
   try {
     const complaints = await Complaint.find()
@@ -393,17 +638,19 @@ const getAllComplaints = async (req, res) => {
       count: complaints.length,
       complaints
     });
+
   } catch (error) {
+    console.error('Get all complaints error:', error);
+
     res.status(500).json({
       success: false,
-      message: 'Unable to retrieve complaints',
-      error: error.message
+      message: 'Unable to retrieve complaints'
     });
   }
 };
 
 
-// 7. Export all controller functions
+// Export all controller functions
 module.exports = {
   createComplaint,
   getMyComplaints,

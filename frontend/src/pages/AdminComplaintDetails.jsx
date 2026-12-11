@@ -24,6 +24,20 @@ const departments = [
   'Drainage'
 ];
 
+const statusTransitions = {
+  SUBMITTED: ['UNDER_REVIEW'],
+  UNDER_REVIEW: ['APPROVED', 'REJECTED', 'NEEDS_INFO'],
+  NEEDS_INFO: ['UNDER_REVIEW'],
+  REOPENED: ['UNDER_REVIEW']
+};
+
+const statusLabels = {
+  UNDER_REVIEW: 'Under Review',
+  APPROVED: 'Approved',
+  REJECTED: 'Rejected',
+  NEEDS_INFO: 'Needs Information'
+};
+
 const AdminComplaintDetails = () => {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -51,7 +65,7 @@ const AdminComplaintDetails = () => {
 
       setComplaint(response.data.complaint);
       setHistory(response.data.history || []);
-      setStatus(response.data.complaint.status);
+      setStatus('');
 
       setWorkerId(
         response.data.complaint.assignedWorker?._id || ''
@@ -303,18 +317,14 @@ const AdminComplaintDetails = () => {
                 value={status}
                 onChange={(event) => setStatus(event.target.value)}
               >
-                <option value="SUBMITTED">Submitted</option>
-                <option value="UNDER_REVIEW">Under Review</option>
-                <option value="APPROVED">Approved</option>
-                <option value="REJECTED">Rejected</option>
-                <option value="NEEDS_INFO">Needs Information</option>
-                <option value="ASSIGNED">Assigned</option>
-                <option value="IN_PROGRESS">In Progress</option>
-                <option value="RESOLUTION_SUBMITTED">
-                  Resolution Submitted
-                </option>
-                <option value="RESOLVED">Resolved</option>
-                <option value="REOPENED">Reopened</option>
+                <option value="">Select a status</option>
+                {(statusTransitions[complaint.status] || []).map(
+                  (nextStatus) => (
+                    <option key={nextStatus} value={nextStatus}>
+                      {statusLabels[nextStatus]}
+                    </option>
+                  )
+                )}
               </select>
 
               <label htmlFor="adminRemarks">
@@ -332,7 +342,7 @@ const AdminComplaintDetails = () => {
               <button
                 type="submit"
                 className="admin-update-button"
-                disabled={updating || status === complaint.status}
+                disabled={updating || !status}
               >
                 <RefreshCw size={16} />
                 {updating ? 'Updating...' : 'Update Status'}
